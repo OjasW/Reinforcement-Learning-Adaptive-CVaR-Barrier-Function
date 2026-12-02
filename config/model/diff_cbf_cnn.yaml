@@ -17,8 +17,12 @@ render:
   goal_clip_to_border: true
   heading_tick: true
   tick_width_px: 2.0
+  scan_point_radius_px: 1.0   # image_source=lidar_scan: each LiDAR hit is drawn as a disc of this radius
 
 geometry: ground_truth          # ground_truth | lidar | tracked_truth
+# CNN image source. truth: true human discs (old runs) | lidar_scan: this step's LiDAR hits (needs geometry=lidar)
+# | lidar_tracks: tracker estimates as discs (needs geometry=lidar or tracked_truth)
+image_source: truth
 lidar:
   num_beams: 360
   fov: 6.283185307179586

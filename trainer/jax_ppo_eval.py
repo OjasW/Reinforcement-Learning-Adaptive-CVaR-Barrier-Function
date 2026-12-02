@@ -12,7 +12,7 @@ from env.jax_social_nav import (
     reset_env_with_keys,
     step_env,
 )
-from env.jax_image_renderer import init_image_history, render_policy_frame  # [IMG]
+from env.jax_image_renderer import init_image_history  # [IMG] frames: jax_tracker.policy_image
 from env import jax_tracker  # [LIDAR]
 
 
@@ -136,16 +136,17 @@ def _evaluate_seed_values(
     state = reset_env_with_keys(env_cfg, keys)
     batch_size = int(keys.shape[0])
     if geometry is not None:  # [LIDAR] first frame from the tracker
-        history, tracker = jax_tracker.init_lidar_obs_history(
-            env_cfg, geometry, state, int(hparams.history_len), jax.random.PRNGKey(0)
+        history, tracker, scan = jax_tracker.init_lidar_obs_history(
+            env_cfg, geometry, state, int(hparams.history_len), jax.random.PRNGKey(0), return_scan=True
         )
     else:
         frame = _policy_obs_frame_from_state(env_cfg, state, hparams)
         history = jnp.repeat(frame[:, None, :], int(hparams.history_len), axis=1)
-        tracker = None
+        tracker = scan = None
     # [IMG] initial image history = first frame repeated (None when images are off)
     img_history = (
-        init_image_history(render_policy_frame(env_cfg, state, render_cfg), image_history_len)
+        init_image_history(jax_tracker.policy_image(env_cfg, render_cfg, geometry, state, tracker, scan),
+                           image_history_len)  # [LIDAR-IMG]
         if use_images else None
     )
  
@@ -247,8 +248,9 @@ def _eval_loop(params, hparams, env_cfg, state, history, img_history, policy_act
         )
         selected_state = _select_tree_by_active(active, curr_state, next_state)
         if use_lidar:  # [LIDAR] scan + track while the episode runs; freeze the tracker once it has ended
-            next_frame, stepped_tracker = jax_tracker.lidar_frame_step(
-                env_cfg, geometry, curr_tracker, selected_state, step_key, jnp.zeros((batch_size,), dtype=bool)
+            next_frame, stepped_tracker, step_scan = jax_tracker.lidar_frame_step(
+                env_cfg, geometry, curr_tracker, selected_state, step_key, jnp.zeros((batch_size,), dtype=bool),
+                return_scan=True,
             )
             next_tracker = _select_tree_by_active(active, curr_tracker, stepped_tracker)
             pm = jax_tracker.perception_metrics(
@@ -265,13 +267,15 @@ def _eval_loop(params, hparams, env_cfg, state, history, img_history, policy_act
             }
         else:
             next_frame = _policy_obs_frame_from_state(env_cfg, selected_state, hparams)
-            next_tracker = None
+            next_tracker = stepped_tracker = step_scan = None
         shifted_history = jnp.concatenate([curr_history[:, 1:, :], next_frame[:, None, :]], axis=1)
         next_history = jnp.where(active[:, None, None], shifted_history, curr_history)
         # [IMG] same rule as the vector history above: shift in a new image while the episode is running,
         # freeze it once the episode has ended (eval does not auto-reset)
         if use_images:
-            next_image = render_policy_frame(env_cfg, selected_state, render_cfg)
+            next_image = jax_tracker.policy_image(  # [LIDAR-IMG] frozen below once the episode has ended
+                env_cfg, render_cfg, geometry, selected_state, stepped_tracker, step_scan
+            )
             shifted_img = jnp.concatenate([curr_img_history[:, 1:], next_image[:, None]], axis=1)
             next_img_history = jnp.where(active[:, None, None, None, None], shifted_img, curr_img_history)
         else:

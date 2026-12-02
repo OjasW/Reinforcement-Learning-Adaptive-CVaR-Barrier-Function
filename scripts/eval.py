@@ -212,7 +212,8 @@ class Evaluator:
         has_qp_viz = hasattr(model_module, "build_qp_context") and hasattr(model_module, "safe_action_mean")
         max_steps = int(env_cfg.max_steps)
         if use_images:
-            from env.jax_image_renderer import init_image_history, render_policy_frame
+            from env.jax_image_renderer import init_image_history
+            from env.jax_tracker import policy_image  # [LIDAR-IMG] truth / lidar_scan / lidar_tracks
         geometry = self._geometry()  # [LIDAR]
         use_lidar = geometry is not None
         if use_lidar:
@@ -246,13 +247,16 @@ class Evaluator:
             rng, reset_key = jax.random.split(rng)
             state = reset_env(env_cfg, reset_key, 1)
             if use_lidar:  # [LIDAR] same first frame as training/eval (fold_in keeps the env key stream)
-                history, tracker = jax_tracker.init_lidar_obs_history(env_cfg, geometry, state, history_len, reset_key)
+                history, tracker, scan = jax_tracker.init_lidar_obs_history(
+                    env_cfg, geometry, state, history_len, reset_key, return_scan=True
+                )
             else:
                 frame = fixed_order_policy_obs_from_state(env_cfg, state)
                 history = jnp.repeat(frame[:, None, :], history_len, axis=1)
-                tracker = None
+                tracker = scan = None
             img_hist = (  # [IMG] first image repeated, exactly as in training
-                init_image_history(render_policy_frame(env_cfg, state, render_cfg), image_history_len)
+                init_image_history(policy_image(env_cfg, render_cfg, geometry, state, tracker, scan),
+                                   image_history_len)  # [LIDAR-IMG]
                 if use_images else None
             )
 
@@ -262,12 +266,13 @@ class Evaluator:
                 rng, step_key = jax.random.split(rng)
                 next_state, reward, done, metrics = step_env(env_cfg, state, action, step_key)
                 if use_lidar:  # [LIDAR]
-                    next_frame, next_tracker = jax_tracker.lidar_frame_step(
-                        env_cfg, geometry, tracker, next_state, step_key, jnp.zeros((1,), dtype=bool)
+                    next_frame, next_tracker, next_scan = jax_tracker.lidar_frame_step(
+                        env_cfg, geometry, tracker, next_state, step_key, jnp.zeros((1,), dtype=bool),
+                        return_scan=True,
                     )
                 else:
                     next_frame = fixed_order_policy_obs_from_state(env_cfg, next_state)
-                    next_tracker = None
+                    next_tracker = next_scan = None
                 next_history = jnp.concatenate([history[:, 1:, :], next_frame[:, None, :]], axis=1)
                 rec = {
                     "state": state,  # state BEFORE this step (what the old trace stored)
@@ -284,7 +289,7 @@ class Evaluator:
                     )
                     rec["viz"] = {**viz, "lidar_points": scan.points, "lidar_valid": scan.valid}
                 if use_images:  # [IMG]
-                    next_img = render_policy_frame(env_cfg, next_state, render_cfg)
+                    next_img = policy_image(env_cfg, render_cfg, geometry, next_state, next_tracker, next_scan)
                     next_img_hist = jnp.concatenate([img_hist[:, 1:], next_img[:, None]], axis=1)
                     if record_images:
                         rec["img"] = img_hist[0, -1]  # newest frame only; the 4-frame stack is rebuilt on the host

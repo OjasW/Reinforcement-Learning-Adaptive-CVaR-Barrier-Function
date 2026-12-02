@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 
 from env.jax_social_nav import fixed_order_policy_obs_from_state, reset_env, step_env
-from env.jax_image_renderer import render_policy_frame, update_image_history  # [IMG] image renderer + image history
+from env.jax_image_renderer import update_image_history  # [IMG] image history (frames: jax_tracker.policy_image)
 from env import jax_tracker  # [LIDAR] estimated QP geometry (scan -> fit -> tracker)
 from trainer.jax_ppo_core import flat_time_batch
 
@@ -246,20 +246,21 @@ def make_rollout_collector(model_module, use_qp, render_cfg=None, geometry=None)
             )
             next_state = _maybe_reset_done_envs(env_cfg, next_state, reset_key, done_bool, batch_size)
             if use_lidar:  # [LIDAR] scan the post-reset state; done_bool clears the tracks of new episodes
-                next_frame, next_tracker = jax_tracker.lidar_frame_step(
-                    env_cfg, geometry, tracker, next_state, reset_key, done_bool
+                next_frame, next_tracker, next_scan = jax_tracker.lidar_frame_step(
+                    env_cfg, geometry, tracker, next_state, reset_key, done_bool, return_scan=True
                 )
                 perception = jax_tracker.perception_metrics(
                     next_state, next_tracker, geometry.tracker, near_range=geometry.perception_range
                 )
             else:
                 next_frame = fixed_order_policy_obs_from_state(env_cfg, next_state)
-                next_tracker = None
+                next_tracker = next_scan = None
             next_history = _update_obs_history(history, next_frame, done_bool)
             # [IMG] render AFTER the reset (same place as next_frame), so a finished env gets the first frame of
             # its new episode, and done_bool overwrites its whole image history, exactly like the vector history.
             if use_images:
-                next_image = render_policy_frame(env_cfg, next_state, render_cfg)  # [IMG] pass render_cfg
+                # [LIDAR-IMG] model.image_source picks true discs, LiDAR hits or tracker estimates
+                next_image = jax_tracker.policy_image(env_cfg, render_cfg, geometry, next_state, next_tracker, next_scan)
                 next_img_hist = update_image_history(img_hist, next_image, done_bool)
             else:
                 next_img_hist = None

@@ -20,7 +20,6 @@ from env.jax_social_nav import config_from_omegaconf, reset_env
 from env.jax_image_renderer import (  # [IMG] renderer config + initial image history
     init_image_history,
     render_config_from_omegaconf,
-    render_policy_frame,
 )
 from env import jax_tracker  # [LIDAR]
 from model import get_jax_model_module
@@ -705,15 +704,18 @@ class JaxTrainerBase:
         ppo_episode_returns = jnp.zeros((self.num_envs,), dtype=jnp.float32)
         # [LIDAR] the first frame comes from the tracker when geometry is estimated (fold_in: same reset key stream)
         if self.geometry is not None:
-            env_history, tracker_state = jax_tracker.init_lidar_obs_history(
-                self.jax_env_cfg, self.geometry, env_state, self.history_len, reset_key
+            env_history, tracker_state, first_scan = jax_tracker.init_lidar_obs_history(
+                self.jax_env_cfg, self.geometry, env_state, self.history_len, reset_key, return_scan=True
             )
         else:
             env_history = init_obs_history(self.jax_env_cfg, env_state, self.history_len)
+            tracker_state = first_scan = None
         # [IMG] image models carry an extra image history; must match the tuple make_rollout_collector unpacks
         parts = (env_state, env_history)
         if self.render_cfg is not None:
-            first_image = render_policy_frame(self.jax_env_cfg, env_state, self.render_cfg)
+            first_image = jax_tracker.policy_image(  # [LIDAR-IMG]
+                self.jax_env_cfg, self.render_cfg, self.geometry, env_state, tracker_state, first_scan
+            )
             parts += (init_image_history(first_image, self.image_history_len),)
         if self.geometry is not None:
             parts += (tracker_state,)  # [LIDAR]

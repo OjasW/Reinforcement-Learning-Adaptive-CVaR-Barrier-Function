@@ -20,6 +20,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
+from env import jax_image_renderer as R  # [LIDAR-IMG]
 from env import jax_lidar as L
 
 F32 = jnp.float32
@@ -269,12 +270,25 @@ class LidarGeometry(NamedTuple):
     source: str = "lidar"
     truth_noise_std: float = 0.02
     perception_range: float = 4.0
+    image_source: str = "truth"  # [LIDAR-IMG] CNN image: truth | lidar_scan | lidar_tracks (see policy_image)
+
+
+IMAGE_SOURCES = ("truth", "lidar_scan", "lidar_tracks")  # [LIDAR-IMG]
 
 
 def geometry_from_omegaconf(model_cfg, env_cfg):
     """None for model.geometry == "ground_truth" (default), else a LidarGeometry."""
     mode = str(model_cfg.get("geometry", "ground_truth"))
+    image_source = str(model_cfg.get("image_source", "truth"))  # [LIDAR-IMG] old configs: truth
+    if image_source not in IMAGE_SOURCES:
+        raise ValueError(f"model.image_source must be one of {IMAGE_SOURCES}, got {image_source!r}")
+    if image_source != "truth" and model_cfg.get("render", None) is None:
+        raise ValueError(f"model.image_source={image_source} needs an image model (model.render)")
+    if image_source == "lidar_scan" and mode != "lidar":
+        raise ValueError("model.image_source=lidar_scan needs model.geometry=lidar (it draws the scan)")
     if mode == "ground_truth":
+        if image_source != "truth":
+            raise ValueError(f"model.image_source={image_source} needs model.geometry=lidar or tracked_truth")
         return None
     if mode not in ("lidar", "tracked_truth"):
         raise ValueError(f"model.geometry must be ground_truth, lidar or tracked_truth, got {mode!r}")
@@ -289,36 +303,65 @@ def geometry_from_omegaconf(model_cfg, env_cfg):
         source="lidar" if mode == "lidar" else "truth",
         truth_noise_std=float(extra.get("truth_noise_std", 0.02)),
         perception_range=float(extra.get("perception_range", 4.0)),
+        image_source=image_source,
     )
 
 
 def _detections(geo: LidarGeometry, state, key):
+    """Returns (Detections, Scan or None). The scan is None for the stage-B "truth" source (no scan)."""
     if geo.source == "truth":
-        return L.noisy_truth_detections(state, geo.lidar.max_clusters, geo.truth_noise_std, key)
-    dets, _scan, _labels = L.detect_from_state(geo.lidar, state, key)
-    return dets
+        return L.noisy_truth_detections(state, geo.lidar.max_clusters, geo.truth_noise_std, key), None
+    dets, scan, _labels = L.detect_from_state(geo.lidar, state, key)
+    return dets, scan
 
 
-def lidar_frame_init(env_cfg, geo: LidarGeometry, state, key):
-    """First frame of an episode batch: fresh tracker, one scan. Returns (frame, tracker)."""
+def lidar_frame_init(env_cfg, geo: LidarGeometry, state, key, return_scan=False):
+    """First frame of an episode batch: fresh tracker, one scan. Returns (frame, tracker[, scan])."""
     batch = state.robot_state.shape[0]
     key = jax.random.fold_in(key, LIDAR_KEY_SALT)
-    tracker = tracker_step(geo.tracker, init_tracker(geo.tracker, batch), _detections(geo, state, key),
-                           jnp.ones((batch,), bool))
-    return lidar_policy_obs(env_cfg, state, tracker, geo.tracker), tracker
+    dets, scan = _detections(geo, state, key)
+    tracker = tracker_step(geo.tracker, init_tracker(geo.tracker, batch), dets, jnp.ones((batch,), bool))
+    frame = lidar_policy_obs(env_cfg, state, tracker, geo.tracker)
+    return (frame, tracker, scan) if return_scan else (frame, tracker)
 
 
-def lidar_frame_step(env_cfg, geo: LidarGeometry, tracker, state, key, reset_mask):
-    """Scan the (already reset) next state and update the tracker. Returns (frame, tracker).
+def lidar_frame_step(env_cfg, geo: LidarGeometry, tracker, state, key, reset_mask, return_scan=False):
+    """Scan the (already reset) next state and update the tracker. Returns (frame, tracker[, scan]).
 
     reset_mask: envs whose state is the first step of a new episode; their tracks are cleared first.
+    return_scan: [LIDAR-IMG] also return the Scan this step used (None for source "truth").
     """
     key = jax.random.fold_in(key, LIDAR_KEY_SALT)
-    tracker = tracker_step(geo.tracker, tracker, _detections(geo, state, key), reset_mask)
-    return lidar_policy_obs(env_cfg, state, tracker, geo.tracker), tracker
+    dets, scan = _detections(geo, state, key)
+    tracker = tracker_step(geo.tracker, tracker, dets, reset_mask)
+    frame = lidar_policy_obs(env_cfg, state, tracker, geo.tracker)
+    return (frame, tracker, scan) if return_scan else (frame, tracker)
 
 
-def init_lidar_obs_history(env_cfg, geo: LidarGeometry, state, history_len, key):
+def init_lidar_obs_history(env_cfg, geo: LidarGeometry, state, history_len, key, return_scan=False):
     """Same as trainer.jax_ppo_rollout.init_obs_history, but the frame comes from the tracker."""
-    frame, tracker = lidar_frame_init(env_cfg, geo, state, key)
-    return jnp.repeat(frame[:, None, :], int(history_len), axis=1), tracker
+    frame, tracker, scan = lidar_frame_init(env_cfg, geo, state, key, return_scan=True)
+    history = jnp.repeat(frame[:, None, :], int(history_len), axis=1)
+    return (history, tracker, scan) if return_scan else (history, tracker)
+
+
+# ---------------------------------------------------------------- [LIDAR-IMG] CNN image source
+def policy_image(env_cfg, render_cfg, geo, state, tracker=None, scan=None):
+    """(B, H, W, 3) uint8 CNN image for the configured image source. Replaces render_policy_frame everywhere.
+
+    truth         true human discs (old behaviour; also the default for geo=None)
+    lidar_scan    this step's LiDAR hits (raw sensor points, no tracker); needs `scan`
+    lidar_tracks  tracker estimates drawn as discs of the known radius (same tracks the QP uses); needs `tracker`
+    For lidar_scan and lidar_tracks nothing reads state.human_*; robot and goal come from the robot's own state.
+    """
+    source = "truth" if geo is None else geo.image_source
+    if source == "truth":
+        return R.render_policy_frame(env_cfg, state, render_cfg)
+    if source == "lidar_tracks":
+        mask = visible_mask(geo.tracker, tracker).astype(F32)
+        radius = jnp.full(mask.shape, geo.tracker.known_radius, F32)
+        return R.render_policy_frame(env_cfg, state, render_cfg, humans=(tracker.x[..., 0:2], radius, mask))
+    if scan is None:
+        raise ValueError("image_source=lidar_scan needs the scan (call lidar_frame_step with return_scan=True)")
+    return R.render_scan_frame(env_cfg, state, render_cfg, scan.ranges, scan.valid, L.beam_angles(geo.lidar),
+                               scan.points)
