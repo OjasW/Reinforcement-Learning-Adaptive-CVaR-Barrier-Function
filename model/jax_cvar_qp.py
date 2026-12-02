@@ -180,9 +180,20 @@ def _solve_slack_qp(params, hparams, obs, q, p, g, h_qp):
     p_qp = jnp.concatenate([p, jnp.zeros((batch, slack_dim), dtype=dtype)], axis=1)
 
     cbf_g = jnp.concatenate([g, -slack_eye], axis=2)
+    cbf_h = h_qp
+    # [QPFIX] Row scaling. Each CBF row reads  g_i . u - s_i <= h_i. Dividing the whole row (its u part, its
+    # slack entry and h_i) by the same positive number c_i leaves the feasible set, and so the solution,
+    # unchanged. It only puts all rows on a similar scale (h_i reaches 50-125 while the box rows are ~1.5),
+    # which stops the interior-point solver from stalling and returning wrong actions (sometimes outside the
+    # action box). c_i is treated as a constant for gradients: the solution does not depend on it.
+    if getattr(hparams, "qp_row_scale", True):
+        row_scale = jnp.maximum(1.0, jnp.maximum(jnp.abs(h_qp), jnp.linalg.norm(g, axis=2)))  # [QPFIX]
+        row_scale = jax.lax.stop_gradient(row_scale)  # [QPFIX]
+        cbf_g = cbf_g / row_scale[:, :, None]  # [QPFIX]
+        cbf_h = h_qp / row_scale  # [QPFIX]
     slack_g = jnp.concatenate([zeros_slack_u, -slack_eye], axis=2)
     g_qp = jnp.concatenate([cbf_g, slack_g], axis=1)
-    h_qp_full = jnp.concatenate([h_qp, jnp.zeros((batch, slack_dim), dtype=dtype)], axis=1)
+    h_qp_full = jnp.concatenate([cbf_h, jnp.zeros((batch, slack_dim), dtype=dtype)], axis=1)  # [QPFIX] cbf_h
 
     total_dim = q_qp.shape[1]
     bound_eye = jnp.eye(hparams.act_dim, dtype=dtype)
